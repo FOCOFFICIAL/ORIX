@@ -1,0 +1,2 @@
+Preview input and scroll completed at 420x680 with original focus
+Header drag and remembered location passed

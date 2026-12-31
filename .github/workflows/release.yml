@@ -1,0 +1,44 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify tag and compile
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw "Tag and Cargo.toml version must match" }
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package x64 build
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path release | Out-Null
+          Copy-Item target/release/orix.exe release/ORIX.exe
+          Copy-Item assets/LICENSE.txt release/Fluent-LICENSE.txt
+          Copy-Item README.md release/README.md
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $zip = "ORIX-$version-x64.zip"
+          Compress-Archive -Path release/ORIX.exe,release/Fluent-LICENSE.txt,release/README.md -DestinationPath "release/$zip"
+          Get-FileHash -Algorithm SHA256 -Path release/ORIX.exe,"release/$zip" |
+            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLowerInvariant(),(Split-Path $_.Path -Leaf) } |
+            Set-Content -Encoding ascii release/SHA256SUMS
+      - name: Publish stable release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          gh release view $env:GITHUB_REF_NAME *> $null
+          if ($LASTEXITCODE -eq 0) { exit 0 }
+          gh release create $env:GITHUB_REF_NAME release/ORIX.exe "release/ORIX-$version-x64.zip" release/SHA256SUMS --verify-tag --title "ORIX $version" --generate-notes

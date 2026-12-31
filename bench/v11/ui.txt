@@ -1,0 +1,4 @@
+panel={X=929,Y=822,Width=420,Height=680}, ratio=0.61765
+move dx=246 dy=65, input focus retained=True
+reopened at moved location=True
+outside closed=True

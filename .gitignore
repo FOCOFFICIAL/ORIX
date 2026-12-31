@@ -1,0 +1,7 @@
+/work/
+/target/
+/dist/
+*.tgz
+*.log
+
+/.cargo/config.toml

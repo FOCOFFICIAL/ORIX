@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<defs>
+ <linearGradient id="a" x1=".15" y1="0" x2=".8" y2="1"><stop stop-color="#18BFFF"/><stop offset=".54" stop-color="#0875EB"/><stop offset="1" stop-color="#2734B6"/></linearGradient>
+ <linearGradient id="b" x2=".5" y2="1"><stop stop-color="#FFFFFF"/><stop offset="1" stop-color="#BBE8FF"/></linearGradient>
+ <linearGradient id="c" x2="1" y2="1"><stop stop-color="#75FFEE"/><stop offset="1" stop-color="#00C5EC"/></linearGradient>
+</defs>
+<rect x="15" y="14" width="98" height="110" rx="23" fill="url(#a)"/>
+<path fill="#073DAB" opacity=".4" d="M35 23h58v10a10 10 0 0 1-10 10H45a10 10 0 0 1-10-10z"/>
+<rect x="39" y="4" width="50" height="27" rx="11" fill="url(#c)"/>
+<rect x="53" y="13" width="22" height="6" rx="3" fill="#076DBF"/>
+<path fill="url(#b)" fill-rule="evenodd" d="M64 42a32 32 0 1 0 .1 0zm0 15a17 17 0 1 1-.1 0z"/>
+<path fill="#243AB5" d="M77 84h23v23H77z"/>
+<path fill="url(#c)" d="M75 80h29a5 5 0 0 1 4 8l-20 22a5 5 0 0 1-9-3z"/>
+</svg>

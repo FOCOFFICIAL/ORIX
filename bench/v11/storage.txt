@@ -1,0 +1,8 @@
+
+running 2 tests
+test history_test::regular_media ... ok
+Stored 1500 unique records and 85 pins in 1.0883596s
+Reopened 1500 records, 85 pins, 63 pages, oldest entry intact
+test history_test::stress_and_reopen ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.48s
