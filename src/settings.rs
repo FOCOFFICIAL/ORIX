@@ -26,6 +26,28 @@ pub enum Theme {
     Dark,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Retention {
+    Off,
+    Week,
+    Month,
+}
+impl Retention {
+    pub fn days(self) -> Option<i64> {
+        match self {
+            Self::Off => None,
+            Self::Week => Some(7),
+            Self::Month => Some(30),
+        }
+    }
+}
+pub fn retention() -> Retention {
+    match (packed() >> 17) & 3 {
+        1 => Retention::Week,
+        2 => Retention::Month,
+        _ => Retention::Off,
+    }
+}
 #[derive(Clone, Copy)]
 pub struct Settings {
     pub replace: bool,
@@ -34,6 +56,7 @@ pub struct Settings {
     pub thumbnails: bool,
     pub paste: bool,
     pub startup: bool,
+    pub retention: Retention,
 }
 static VALUE: AtomicU32 =
     AtomicU32::new(DEFAULT_SHORTCUT as u32 | (1 << 12) | (1 << 15) | (1 << 16));
@@ -145,6 +168,7 @@ pub fn current() -> Settings {
         },
         thumbnails: value & (1 << 15) != 0,
         paste: value & (1 << 16) != 0,
+        retention: retention(),
         startup: if crate::preview() {
             PREVIEW_STARTUP.load(Relaxed)
         } else {
@@ -167,7 +191,8 @@ pub fn save(settings: Settings) -> io::Result<()> {
         | ((settings.replace as u32) << 12)
         | ((settings.theme as u32) << 13)
         | ((settings.thumbnails as u32) << 15)
-        | ((settings.paste as u32) << 16);
+        | ((settings.paste as u32) << 16)
+        | ((settings.retention as u32) << 17);
     if !crate::preview() {
         write_value(
             KEY,

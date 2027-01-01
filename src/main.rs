@@ -7,6 +7,8 @@ mod history_test;
 mod native;
 mod panel;
 mod pins;
+mod rich;
+mod search;
 mod settings;
 mod thumb;
 mod update;
@@ -14,8 +16,18 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{borrow::Cow, sync::Arc};
 type Sender = async_channel::Sender<Event>;
+enum Navigation {
+    Up,
+    Down,
+    Paste(bool),
+    Search,
+    Close,
+}
+
 enum Event {
     Batch(history::Batch),
+    SearchResult(u64, Option<history::Batch>),
+    Navigate(Navigation),
     Changed(usize, Option<bool>),
     Settings,
     ThemeChanged,
@@ -53,6 +65,7 @@ impl AssetSource for Assets {
             "settings",
             "arrow_sync",
             "keyboard",
+            "search",
             "checkmark"
         ))
     }
@@ -65,6 +78,10 @@ const WIDTH: f32 = HEIGHT * 0.618;
 fn preview() -> bool {
     static PREVIEW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *PREVIEW.get_or_init(|| std::env::args().any(|s| s == "--preview"))
+}
+fn interaction_test() -> bool {
+    static RUN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RUN.get_or_init(|| preview() && std::env::args().any(|s| s == "--interaction-test"))
 }
 fn main() {
     if !native::instance() {

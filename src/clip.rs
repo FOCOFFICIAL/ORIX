@@ -1,4 +1,7 @@
-use crate::{Event, Sender, native};
+use crate::{
+    Event, Sender, native,
+    rich::{self, RichText},
+};
 use std::{
     ptr::*,
     sync::{
@@ -25,11 +28,14 @@ static OWN: AtomicU32 = AtomicU32::new(0);
 pub struct Payload {
     pub kind: u32,
     pub data: Arc<[u8]>,
+    pub rich: RichText,
 }
 pub enum Job {
     Stop,
     Read,
-    Paste(usize, usize),
+    InitialRead,
+    Paste(usize, usize, bool),
+    Prune,
     Pin(usize, bool),
     Delete(usize),
     Clear,
@@ -80,7 +86,9 @@ fn bytes(fmt: u32, cap: usize) -> Option<Arc<[u8]>> {
 fn read(owner: HWND) -> Option<Payload> {
     let _guard = open(owner)?;
     unsafe {
-        if GetClipboardSequenceNumber() == OWN.load(Ordering::Acquire) {
+        if GetClipboardOwner() == owner
+            || GetClipboardSequenceNumber() == OWN.load(Ordering::Acquire)
+        {
             return None;
         }
         if [
@@ -123,71 +131,135 @@ fn read(owner: HWND) -> Option<Payload> {
             return Some(Payload {
                 kind: FILES,
                 data: data.into(),
+                rich: RichText::default(),
             });
         }
-        for kind in [DIB, V5, PNG, TEXT] {
+        let html_id = format("HTML Format");
+        let rtf_id = format("Rich Text Format");
+        let rich = RichText {
+            html: bytes(html_id, rich::LIMIT),
+            rtf: bytes(rtf_id, rich::LIMIT),
+        };
+        if (rich.html.is_some() || rich.rtf.is_some())
+            && let Some(data) = text_data()
+        {
+            return Some(Payload {
+                kind: TEXT,
+                data,
+                rich,
+            });
+        }
+        for kind in [DIB, V5, PNG] {
             let id = if kind == PNG { format("PNG") } else { kind };
-            if IsClipboardFormatAvailable(id) == 0 {
-                continue;
+            if let Some(data) = bytes(id, LIMIT) {
+                return Some(Payload {
+                    kind,
+                    data,
+                    rich: RichText::default(),
+                });
             }
-            if let Some(data) = bytes(id, if kind == TEXT { 4 * 1024 * 1024 } else { LIMIT }) {
-                if kind == TEXT {
-                    let Some(end) = data.chunks_exact(2).position(|p| p == [0, 0]) else {
-                        continue;
-                    };
-                    if end == 0 {
-                        continue;
-                    }
-                    let len = end * 2 + 2;
-                    let data = if len == data.len() {
-                        data
-                    } else {
-                        Arc::from(&data[..len])
-                    };
-                    return Some(Payload { kind, data });
-                }
-                return Some(Payload { kind, data });
-            }
+        }
+        if let Some(data) = text_data() {
+            return Some(Payload {
+                kind: TEXT,
+                data,
+                rich: RichText::default(),
+            });
         }
         None
     }
 }
-pub fn string(b: &[u8], n: usize) -> String {
-    let v: Vec<_> = b
-        .chunks_exact(2)
-        .take(n)
-        .map(|a| u16::from_le_bytes([a[0], a[1]]))
-        .take_while(|&a| a != 0)
-        .collect();
-    String::from_utf16_lossy(&v)
+fn text_data() -> Option<Arc<[u8]>> {
+    let data = bytes(TEXT, 4 * 1024 * 1024)?;
+    let end = data.chunks_exact(2).position(|p| p == [0, 0])?;
+    if end == 0 {
+        return None;
+    }
+    let len = end * 2 + 2;
+    Some(if len == data.len() {
+        data
+    } else {
+        Arc::from(&data[..len])
+    })
 }
-fn write(owner: HWND, p: &Payload) -> bool {
-    let Some(_guard) = open(owner) else {
-        return false;
-    };
+pub fn string(b: &[u8], n: usize) -> String {
+    char::decode_utf16(
+        b.chunks_exact(2)
+            .take(n)
+            .map(|a| u16::from_le_bytes([a[0], a[1]]))
+            .take_while(|&a| a != 0),
+    )
+    .map(|decoded| decoded.unwrap_or(char::REPLACEMENT_CHARACTER))
+    .collect()
+}
+fn formats(p: &Payload, plain: bool) -> Vec<(u32, &[u8], usize)> {
+    let id = if p.kind == PNG { format("PNG") } else { p.kind };
+    let mut entries = Vec::with_capacity(3);
+    if p.kind == TEXT && !plain {
+        for (kind, data) in [
+            ("HTML Format", &p.rich.html),
+            ("Rich Text Format", &p.rich.rtf),
+        ] {
+            if let Some(data) = data {
+                entries.push((format(kind), data.as_ref(), 1));
+            }
+        }
+    }
+    entries.push((id, p.data.as_ref(), if p.kind == TEXT { 2 } else { 0 }));
+    entries
+}
+struct ClipboardBuffer {
+    kind: u32,
+    handle: HGLOBAL,
+}
+impl Drop for ClipboardBuffer {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                GlobalFree(self.handle);
+            }
+        }
+    }
+}
+fn write(owner: HWND, p: &Payload, plain: bool) -> bool {
+    let mut buffers = Vec::new();
     unsafe {
-        let h = GlobalAlloc(
-            GMEM_MOVEABLE | GMEM_ZEROINIT,
-            p.data.len() + if p.kind == TEXT { 2 } else { 0 },
-        );
-        if h.is_null() {
+        for (kind, data, padding) in formats(p, plain) {
+            if kind == 0 {
+                return false;
+            }
+            let buffer = ClipboardBuffer {
+                kind,
+                handle: GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len() + padding),
+            };
+            if buffer.handle.is_null() {
+                return false;
+            }
+            let ptr = GlobalLock(buffer.handle);
+            if ptr.is_null() {
+                return false;
+            }
+            copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
+            GlobalUnlock(buffer.handle);
+            buffers.push(buffer);
+        }
+        let Some(_guard) = open(owner) else {
+            return false;
+        };
+        if EmptyClipboard() == 0 {
             return false;
         }
-        let ptr = GlobalLock(h);
-        if ptr.is_null() {
-            GlobalFree(h);
-            return false;
-        }
-        copy_nonoverlapping(p.data.as_ptr(), ptr.cast(), p.data.len());
-        GlobalUnlock(h);
-        let id = if p.kind == PNG { format("PNG") } else { p.kind };
-        if id == 0 || EmptyClipboard() == 0 || SetClipboardData(id, h).is_null() {
-            GlobalFree(h);
-            return false;
+        let mut main_written = false;
+        for buffer in &mut buffers {
+            if !SetClipboardData(buffer.kind, buffer.handle).is_null() {
+                if buffer.kind == p.kind || p.kind == PNG {
+                    main_written = true
+                }
+                buffer.handle = null_mut();
+            }
         }
         OWN.store(GetClipboardSequenceNumber(), Ordering::Release);
-        drop(_guard);
-        true
+        main_written
     }
 }
 pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
@@ -198,13 +270,15 @@ pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
     };
     if crate::preview() {
         if std::env::args().any(|a| a == "--samples") {
-            for i in (1..=65).rev() {
+            let count = if crate::interaction_test() { 1500 } else { 65 };
+            for i in (1..=count).rev() {
                 let title = match i {
                     1 => "ORIX 剪贴板".to_owned(),
                     2 => "把灵感留在手边。".to_owned(),
                     3 => "设计稿 · 280 × 453".to_owned(),
                     4 => "会议纪要与下周安排".to_owned(),
                     5 => "取色值  #0067C0".to_owned(),
+                    1500 => "ORIX 长期历史 Needle-1500".to_owned(),
                     _ => format!("示例文本 {i:03}"),
                 };
                 let data: Vec<u8> = wide(&title)
@@ -214,9 +288,10 @@ pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
                 let _ = store.add(&Payload {
                     kind: TEXT,
                     data: data.into(),
+                    rich: RichText::default(),
                 });
             }
-            let _ = store.pin(64, true);
+            let _ = store.pin((count - 1) as usize, true);
         }
     } else if store.migrate().is_err() {
         let _ = tx.try_send(Event::Error("旧版固定项导入失败"));
@@ -234,24 +309,30 @@ pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
         }
         let result = (|| -> anyhow::Result<()> {
             match job {
-                Job::Read => {
+                Job::Read | Job::InitialRead => {
                     if crate::preview() {
                         return Ok(());
                     }
                     let Some(payload) = read(owner as HWND) else {
                         return Ok(());
                     };
-                    store.add(&payload)?;
+                    if matches!(job, Job::InitialRead) {
+                        store.add_initial(&payload)?;
+                    } else {
+                        store.add(&payload)?;
+                    }
                     tx.try_send(Event::Batch(store.batch(i64::MAX)?))?;
                 }
-                Job::Paste(id, target) => {
+                Job::Paste(id, target, plain) => {
                     let payload = store.fetch(id)?;
                     if !crate::preview() {
-                        if !write(owner as HWND, &payload) {
+                        if !write(owner as HWND, &payload, plain) {
                             let _ = tx.try_send(Event::Error("剪贴板正忙"));
                         } else {
                             native::paste(target);
                         }
+                    } else if crate::interaction_test() {
+                        native::paste(target);
                     }
                 }
                 Job::Pin(id, state) => {
@@ -271,6 +352,11 @@ pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
                         let _ = tx.try_send(Event::LoadFailed);
                     }
                 }
+                Job::Prune => {
+                    if !crate::preview() && store.prune(crate::settings::retention())? {
+                        show(&store, i64::MAX)?;
+                    }
+                }
                 Job::Stop => {}
             }
             Ok(())
@@ -285,3 +371,7 @@ pub fn worker(owner: usize, tx: Sender, jobs: std::sync::mpsc::Receiver<Job>) {
         let _ = std::fs::remove_dir(path.parent().unwrap());
     }
 }
+
+#[cfg(test)]
+#[path = "clip_test.rs"]
+mod tests;

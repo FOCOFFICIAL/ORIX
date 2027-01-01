@@ -70,6 +70,7 @@ pub fn load() -> io::Result<Vec<Payload>> {
         out.push(Payload {
             kind,
             data: Arc::from(&rest[8..8 + len]),
+            rich: Default::default(),
         });
         rest = &rest[8 + len..];
     }

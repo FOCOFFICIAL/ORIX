@@ -21,6 +21,8 @@ unsafe extern "C" {
         tail: *mut *const c_char,
     ) -> i32;
     fn sqlite3_step(stmt: Raw) -> i32;
+    fn sqlite3_changes(db: Raw) -> i32;
+    fn sqlite3_column_type(stmt: Raw, n: i32) -> i32;
     fn sqlite3_finalize(stmt: Raw) -> i32;
     fn sqlite3_bind_int64(stmt: Raw, n: i32, value: i64) -> i32;
     fn sqlite3_bind_blob(
@@ -83,6 +85,9 @@ impl Db {
     pub fn exec(&self, sql: &'static str) -> Result<()> {
         self.sql(sql)?.finish()
     }
+    pub fn changes(&self) -> i32 {
+        unsafe { sqlite3_changes(self.0) }
+    }
     pub fn transaction<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         self.exec("BEGIN IMMEDIATE")?;
         let result = f().and_then(|value| {
@@ -123,6 +128,13 @@ impl Statement<'_> {
     }
     pub fn int(&self, col: i32) -> i64 {
         unsafe { sqlite3_column_int64(self.0, col) }
+    }
+    pub fn optional_bytes(&self, col: i32) -> Result<Option<&[u8]>> {
+        if unsafe { sqlite3_column_type(self.0, col) } == 5 {
+            Ok(None)
+        } else {
+            self.bytes(col).map(Some)
+        }
     }
     pub fn bytes(&self, col: i32) -> Result<&[u8]> {
         unsafe {

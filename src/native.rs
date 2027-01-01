@@ -1,5 +1,5 @@
 use crate::{
-    Event, Sender,
+    Event, Navigation, Sender,
     clip::{Job, wide},
     settings,
 };
@@ -16,7 +16,11 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    System::{
+        DataExchange::*,
+        LibraryLoader::GetModuleHandleW,
+        Threading::{AttachThreadInput, CreateMutexW, GetCurrentThreadId},
+    },
     UI::{HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
 static TX: OnceLock<Sender> = OnceLock::new();
@@ -32,6 +36,11 @@ const SETTINGS: u32 = WM_APP + 7;
 const SHORTCUT: u32 = WM_APP + 8;
 const READY: u32 = WM_APP + 9;
 const CAPTURE_HOOK: u32 = WM_APP + 10;
+const RETENTION: u32 = WM_APP + 11;
+const TEST_OPEN: u32 = WM_APP + 12;
+static INPUT_OWNER: AtomicUsize = AtomicUsize::new(0);
+static SEARCH_OWNER: AtomicUsize = AtomicUsize::new(0);
+static NAV_HELD: AtomicUsize = AtomicUsize::new(0);
 const TITLE: &str = "ORIX Clipboard";
 static SETTINGS_VIEW: AtomicBool = AtomicBool::new(false);
 static CAPTURING: AtomicBool = AtomicBool::new(false);
@@ -114,7 +123,8 @@ pub fn instance() -> bool {
             && !old.is_null()
             && (FindWindowW(class.as_ptr(), wide("ORIX Ready").as_ptr()) == old
                 || FindWindowW(class.as_ptr(), wide("ORIX 1.1 Ready").as_ptr()) == old
-                || FindWindowW(class.as_ptr(), wide("ORIX 1.2 Ready").as_ptr()) == old);
+                || FindWindowW(class.as_ptr(), wide("ORIX 1.2 Ready").as_ptr()) == old
+                || FindWindowW(class.as_ptr(), wide("ORIX 1.2.1 Ready").as_ptr()) == old);
         if std::env::args().any(|a| a == "--quit") {
             if !old.is_null() && !first_release {
                 PostMessageW(old, WM_CLOSE, 0, 0);
@@ -126,10 +136,10 @@ pub fn instance() -> bool {
             let choice = MessageBoxW(
                 null_mut(),
                 wide(
-                    "正在运行旧版 ORIX。现在切换到 1.2.1 吗？\n如使用 1.0，请先固定需要保留的记录。",
+                    "正在运行旧版 ORIX。现在切换到 1.4 吗？\n如使用 1.0，请先固定需要保留的记录。",
                 )
                 .as_ptr(),
-                wide("ORIX 1.2.1").as_ptr(),
+                wide("ORIX 1.4").as_ptr(),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             );
             if choice != IDYES {
@@ -222,6 +232,92 @@ fn host() -> HWND {
 pub fn visible() -> bool {
     unsafe { IsWindowVisible(panel()) != 0 }
 }
+pub fn foreground_window() -> usize {
+    unsafe { GetForegroundWindow() as usize }
+}
+pub fn navigation_target(target: usize) {
+    INPUT_OWNER.store(target, Relaxed);
+}
+pub fn refresh_retention() {
+    unsafe {
+        PostMessageW(host(), RETENTION, 0, 0);
+    }
+}
+unsafe fn foreground(h: HWND) -> bool {
+    unsafe {
+        if h.is_null() || IsWindow(h) == 0 {
+            return false;
+        }
+        if SetForegroundWindow(h) != 0 {
+            return true;
+        }
+        let current = GetCurrentThreadId();
+        let other = GetWindowThreadProcessId(GetForegroundWindow(), null_mut());
+        if other == 0 || other == current || AttachThreadInput(current, other, 1) == 0 {
+            return false;
+        }
+        let result = SetForegroundWindow(h) != 0;
+        AttachThreadInput(current, other, 0);
+        result
+    }
+}
+pub fn focus_search() -> bool {
+    unsafe {
+        let previous = GetForegroundWindow();
+        if previous == panel() {
+            return true;
+        }
+        if !foreground(panel()) {
+            return false;
+        }
+        SEARCH_OWNER.store(previous as usize, Relaxed);
+        SetFocus(panel());
+        true
+    }
+}
+pub fn restore_search_focus() {
+    let previous = SEARCH_OWNER.swap(0, Relaxed) as HWND;
+    unsafe {
+        if !previous.is_null() && GetForegroundWindow() == panel() {
+            let _ = foreground(previous);
+        }
+    }
+}
+fn navigate(key: u16, down: bool) -> bool {
+    let bit = match key {
+        VK_UP => 1,
+        VK_DOWN => 2,
+        VK_RETURN => 4,
+        VK_ESCAPE => 8,
+        0x46 => 16,
+        _ => return false,
+    };
+    if !down {
+        return NAV_HELD.fetch_and(!bit, Relaxed) & bit != 0;
+    }
+    if !visible() || SETTINGS_VIEW.load(Relaxed) {
+        return false;
+    }
+    let focused = unsafe { GetForegroundWindow() as usize };
+    if focused == 0 || focused != INPUT_OWNER.load(Relaxed) || focused == panel() as usize {
+        return false;
+    }
+    let mods = modifiers();
+    let action = match (key, mods) {
+        (VK_UP, 0) => Navigation::Up,
+        (VK_DOWN, 0) => Navigation::Down,
+        (VK_RETURN, 0) => Navigation::Paste(false),
+        (VK_RETURN, settings::CTRL) => Navigation::Paste(true),
+        (VK_ESCAPE, 0) => Navigation::Close,
+        (0x46, settings::CTRL) => Navigation::Search,
+        _ => return false,
+    };
+    let previous = NAV_HELD.fetch_or(bit, Relaxed);
+    if bit <= 2 || previous & bit == 0 {
+        post(Event::Navigate(action));
+    }
+    true
+}
 fn modifiers() -> u16 {
     (if held(VK_CONTROL) { settings::CTRL } else { 0 })
         | (if held(VK_MENU) { settings::ALT } else { 0 })
@@ -292,6 +388,9 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
                 }));
                 return 1;
             }
+            if navigate(key, down) {
+                return 1;
+            }
             if !crate::preview() {
                 if key == VK_V {
                     if !down && V_DOWN.swap(false, Relaxed) {
@@ -305,7 +404,7 @@ unsafe extern "system" fn keyboard(code: i32, w: usize, l: isize) -> isize {
                         return 1;
                     }
                 }
-                if key == VK_ESCAPE && down && visible() {
+                if key == VK_ESCAPE && down && visible() && GetForegroundWindow() != panel() {
                     post(Event::Hide);
                     return 1;
                 }
@@ -409,6 +508,8 @@ pub fn hide() {
     unsafe {
         *DRAG.lock().unwrap() = None;
         cancel_capture();
+        restore_search_focus();
+        INPUT_OWNER.store(0, Relaxed);
         ShowWindow(panel(), SW_HIDE);
         PostMessageW(host(), WATCH, 0, 0);
     }
@@ -439,8 +540,8 @@ pub fn show(settings_view: bool) {
         let (mut dpi, mut y_dpi) = (96, 96);
         GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dpi, &mut y_dpi);
         let scale = |v: i32| v * dpi as i32 / 96;
-        let logical_height = if settings_view { 378. } else { crate::HEIGHT };
-        let ratio = if settings_view { 360. / 378. } else { 0.618 };
+        let logical_height = if settings_view { 418. } else { crate::HEIGHT };
+        let ratio = if settings_view { 360. / 418. } else { 0.618 };
         let height = (logical_height * dpi as f32 / 96.)
             .round()
             .min((r.bottom - r.top) as f32)
@@ -532,6 +633,14 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                     post(Event::Hide);
                 }
             }
+            RETENTION => {
+                KillTimer(h, 3);
+                if settings::retention().days().is_some() {
+                    SetTimer(h, 3, 3600000, None);
+                    job(Job::Prune);
+                }
+            }
+            WM_TIMER if w == 3 => job(Job::Prune),
             WM_TIMER if w == 2 => {
                 KillTimer(h, 2);
                 job(Job::Read);
@@ -590,6 +699,7 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 }
                 _ => {}
             },
+            TEST_OPEN if crate::interaction_test() => post(Event::Toggle(w)),
             SETTINGS => post(Event::Settings),
             WM_SETTINGCHANGE => post(Event::ThemeChanged),
             READY => set_ready(h),
@@ -631,7 +741,7 @@ unsafe fn set_ready(h: HWND) {
                 wide(if crate::preview() {
                     "ORIX Ready"
                 } else {
-                    "ORIX 1.2.1 Ready"
+                    "ORIX 1.4 Ready"
                 })
                 .as_ptr(),
             );
@@ -664,7 +774,7 @@ fn listen(tx: Sender) {
             null(),
         );
         HOST.store(h as _, Relaxed);
-        let hook = if crate::preview() {
+        let hook = if crate::preview() && !crate::interaction_test() {
             null_mut()
         } else {
             SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), ins, 0)
@@ -687,7 +797,11 @@ fn listen(tx: Sender) {
         let worker = thread::spawn(move || crate::clip::worker(owner, tx, rx));
         if !crate::preview() {
             tray(h, NIM_ADD);
-            job(Job::Read);
+            job(Job::InitialRead);
+            if settings::retention().days().is_some() {
+                SetTimer(h, 3, 3600000, None);
+                job(Job::Prune);
+            }
         }
         KEYBOARD.store(hook as usize, Relaxed);
         if !crate::preview() && !register(h, settings::current().shortcut) {

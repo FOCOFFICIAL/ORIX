@@ -1,6 +1,6 @@
 [package]
 name = "orix"
-version = "1.2.1"
+version = "1.4.0"
 repository = "https://github.com/FOCOFFICIAL/ORIX"
 edition = "2024"
 

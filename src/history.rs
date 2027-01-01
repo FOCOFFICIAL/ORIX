@@ -67,7 +67,7 @@ fn label(p: &Payload) -> String {
         _ => "图片".into(),
     }
 }
-fn glyph(kind: u32, title: &str) -> &'static str {
+pub(crate) fn glyph(kind: u32, title: &str) -> &'static str {
     match kind {
         TEXT => "text_align_left",
         FILES => {
@@ -94,19 +94,50 @@ fn glyph(kind: u32, title: &str) -> &'static str {
         _ => "image",
     }
 }
+pub(crate) fn decode_body(kind: u32, body: &[u8]) -> Result<Vec<u8>> {
+    let raw = dpapi(body, false)?;
+    ensure!(raw.len() > 4 && raw.len() <= LIMIT + 4 && raw[..4] == kind.to_le_bytes());
+    let data = &raw[4..];
+    ensure!(matches!(kind, TEXT | FILES | DIB | V5 | PNG) && (kind != FILES || data.len() >= 24));
+    Ok(raw)
+}
 pub fn fetch(db: &Db, id: usize) -> Result<Payload> {
     let mut q = db
-        .sql("SELECT kind,body FROM clips WHERE id=?")?
+        .sql("SELECT kind,body,rich FROM clips WHERE id=?")?
         .num(1, id as i64)?;
     ensure!(q.next()?);
     let kind = q.int(0) as u32;
-    let raw = dpapi(q.bytes(1)?, false)?;
-    ensure!(raw.len() > 4 && raw.len() <= LIMIT + 4 && raw[..4] == kind.to_le_bytes());
-    let b = &raw[4..];
-    ensure!(matches!(kind, TEXT | FILES | DIB | V5 | PNG) && (kind != FILES || b.len() >= 24));
-    Ok(Payload {
+    let raw = decode_body(kind, q.bytes(1)?)?;
+    let mut p = Payload {
         kind,
-        data: Arc::from(b),
+        data: Arc::from(&raw[4..]),
+        rich: Default::default(),
+    };
+    if let Some(data) = q.optional_bytes(2)? {
+        // Keep the primary text readable if optional formatting is damaged.
+        p.rich = dpapi(data, false)
+            .ok()
+            .and_then(|raw| crate::rich::RichText::decode(&raw).ok())
+            .unwrap_or_default();
+    }
+    Ok(p)
+}
+fn now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs() as i64)
+}
+fn migrate_columns(db: &Db) -> Result<()> {
+    db.transaction(||{
+        let has_column=|name:&[u8]|->Result<bool>{
+            let mut query=db.sql("SELECT name FROM pragma_table_info('clips')")?;
+            while query.next()? {if query.bytes(0)?==name{return Ok(true)}}
+            Ok(false)
+        };
+        if !has_column(b"copied_at")?{db.exec("ALTER TABLE clips ADD COLUMN copied_at INTEGER NOT NULL DEFAULT 0")?;}
+        if !has_column(b"rich")?{db.exec("ALTER TABLE clips ADD COLUMN rich BLOB")?;}
+        db.exec("CREATE INDEX IF NOT EXISTS clips_retention ON clips(copied_at) WHERE pin=0 OR copied_at=0")?;
+        db.sql("UPDATE clips SET copied_at=? WHERE (pin=0 OR copied_at=0) AND copied_at=0")?.num(1,now())?.finish()
     })
 }
 impl Store {
@@ -119,6 +150,7 @@ impl Store {
         db.exec("PRAGMA secure_delete=ON")?;
         db.exec("CREATE TABLE IF NOT EXISTS meta(id INTEGER PRIMARY KEY, value BLOB NOT NULL)")?;
         db.exec("CREATE TABLE IF NOT EXISTS clips(id INTEGER PRIMARY KEY AUTOINCREMENT,kind INTEGER NOT NULL,tag BLOB UNIQUE NOT NULL,pin INTEGER NOT NULL, title BLOB NOT NULL,body BLOB NOT NULL)")?;
+        migrate_columns(&db)?;
         let secret = {
             let mut q = db.sql("SELECT value FROM meta WHERE id=1")?;
             if q.next()? {
@@ -162,12 +194,12 @@ impl Store {
         let legacy = crate::pins::load()?;
         self.db.transaction(|| {
             for p in legacy.iter().rev() {
-                self.insert(p, true)?;
+                self.insert(p, true, now(), false)?;
             }
             self.db.exec("INSERT INTO meta VALUES(2,1)")
         })
     }
-    fn insert(&self, p: &Payload, pin: bool) -> Result<()> {
+    fn insert(&self, p: &Payload, pin: bool, copied_at: i64, initial: bool) -> Result<()> {
         let mut raw = Vec::with_capacity(p.data.len() + 4);
         raw.extend(p.kind.to_le_bytes());
         raw.extend_from_slice(&p.data);
@@ -185,6 +217,15 @@ impl Store {
                 )
             } >= 0
         );
+        if initial
+            && self
+                .db
+                .sql("SELECT id FROM clips WHERE tag=?")?
+                .blob(1, &tag)?
+                .next()?
+        {
+            return Ok(());
+        }
         let title = label(p);
         let enc = dpapi(
             if title.is_empty() {
@@ -196,12 +237,44 @@ impl Store {
         )?;
         let body = dpapi(&raw, true)?;
         // A new row ID promotes duplicates to the front while retaining the pin.
-        self.db.sql("INSERT OR REPLACE INTO clips(kind,tag,pin,title,body) VALUES(?1,?2,MAX(?3,COALESCE((SELECT pin FROM clips WHERE tag=?2),0)),?4,?5)")?
-            .num(1,p.kind as i64)?.blob(2,&tag)?.num(3,pin as i64)?.blob(4,&enc)?.blob(5,&body)?.finish()
+        let rich = p.rich.encode().map(|raw| dpapi(&raw, true)).transpose()?;
+        let stmt=self.db.sql("INSERT OR REPLACE INTO clips(kind,tag,pin,title,body,copied_at,rich) VALUES(?1,?2,MAX(?3,COALESCE((SELECT pin FROM clips WHERE tag=?2),0)),?4,?5,?6,?7)")?
+            .num(1,p.kind as i64)?.blob(2,&tag)?.num(3,pin as i64)?.blob(4,&enc)?.blob(5,&body)?.num(6,copied_at)?;
+        match rich {
+            Some(rich) => stmt.blob(7, &rich)?.finish(),
+            None => stmt.finish(),
+        }
     }
     pub fn add(&mut self, p: &Payload) -> Result<()> {
-        self.insert(p, false)?;
-        Ok(())
+        self.insert(p, false, now(), false)
+    }
+    pub fn add_initial(&self, p: &Payload) -> Result<()> {
+        self.insert(p, false, now(), true)
+    }
+    pub fn prune(&self, retention: crate::settings::Retention) -> Result<bool> {
+        self.prune_at(retention, now())
+    }
+    pub(crate) fn prune_at(
+        &self,
+        retention: crate::settings::Retention,
+        time: i64,
+    ) -> Result<bool> {
+        let Some(days) = retention.days() else {
+            return Ok(false);
+        };
+        self.db
+            .sql("DELETE FROM clips WHERE pin=0 AND copied_at>0 AND copied_at<=?")?
+            .num(1, time.saturating_sub(days * 86400))?
+            .finish()?;
+        let changed = self.db.changes() != 0;
+        if changed {
+            let _ = self.db.exec("PRAGMA incremental_vacuum(128)");
+        }
+        Ok(changed)
+    }
+    #[cfg(test)]
+    pub(crate) fn add_at(&self, p: &Payload, time: i64) -> Result<()> {
+        self.insert(p, false, time, false)
     }
     pub fn pin(&self, id: usize, pin: bool) -> Result<()> {
         self.db
